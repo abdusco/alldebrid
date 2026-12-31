@@ -254,11 +254,35 @@ func (c *Client) WaitForDownloadLinks(ctx context.Context, magnetID int, timeout
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
+	const pollInterval = 1 * time.Second
 
-	attempts := 0
-	for {
+	// Check first, then wait: cached magnets are ready right away.
+	for attempt := 1; ; attempt++ {
+		links, err := c.GetTorrentLinks(ctx, magnetID)
+		switch {
+		case err != nil:
+			log.Ctx(ctx).Warn().
+				Err(err).
+				Int("magnet_id", magnetID).
+				Int("attempt", attempt).
+				Msg("Failed to get torrent links, retrying")
+		case len(links) > 0:
+			var wg sync.WaitGroup
+			for _, link := range links {
+				wg.Go(func() {
+					c.unrestrictLink(ctx, link)
+				})
+			}
+			wg.Wait()
+
+			return links, nil
+		default:
+			log.Ctx(ctx).Debug().
+				Int("magnet_id", magnetID).
+				Int("attempt", attempt).
+				Msg("No links ready yet")
+		}
+
 		select {
 		case <-ctx.Done():
 			log.Ctx(ctx).Warn().
@@ -266,44 +290,7 @@ func (c *Client) WaitForDownloadLinks(ctx context.Context, magnetID int, timeout
 				Dur("timeout", timeout).
 				Msg("Timeout reached while waiting for download links")
 			return nil, ctx.Err()
-		case <-ticker.C:
-			attempts++
-			log.Ctx(ctx).Debug().
-				Int("magnet_id", magnetID).
-				Int("attempt", attempts).
-				Msg("Checking for torrent links")
-
-			links, err := c.GetTorrentLinks(ctx, magnetID)
-			if err != nil {
-				log.Ctx(ctx).Warn().
-					Err(err).
-					Int("magnet_id", magnetID).
-					Msg("Failed to get torrent links, retrying")
-				continue
-			}
-			if len(links) > 0 {
-				log.Ctx(ctx).Debug().
-					Int("magnet_id", magnetID).
-					Int("link_count", len(links)).
-					Msg("Found download links, starting unrestriction")
-
-				var wg sync.WaitGroup
-				for _, link := range links {
-					wg.Add(1)
-					go func(l *Link) {
-						defer wg.Done()
-						c.unrestrictLink(ctx, l)
-					}(link)
-				}
-				wg.Wait()
-
-				return links, nil
-			}
-
-			log.Ctx(ctx).Debug().
-				Int("magnet_id", magnetID).
-				Int("attempt", attempts).
-				Msg("No links ready yet, waiting for next check")
+		case <-time.After(pollInterval):
 		}
 	}
 }
